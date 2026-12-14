@@ -34,20 +34,21 @@ jobs:
           BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           mkdir -p work/h/src/com/noxen/nanotok work/h/c work/h/d work/h/s work/decoded/smali/com/noxen/nanotok
 
-          cat << 'EOF' > work/h/src/com/noxen/nanotok/DeadWeightBridge.java
+          cat << 'EOF' > work/h/src/com/noxen/nanotok/NanoCore.java
           package com.noxen.nanotok;
           import android.content.*;
-          import android.net.Uri;
           import java.net.*;
-          public class DeadWeightBridge {
+          import java.util.*;
+
+          public class NanoCore {
               private static volatile boolean lk = false;
-              public static Uri.Builder appendQueryParameter(Uri.Builder b, String k, String v) {
-                  if (k != null) {
-                      if (k.matches("region|carrier_region|sys_region|account_region|residence|op_region")) v = "KZ";
-                      else if (k.equals("mcc_mnc")) v = "40101";
-                  }
-                  return b.appendQueryParameter(k, v);
+
+              public static void initLocale() {
+                  try {
+                      Locale.setDefault(new Locale("ru", "KZ"));
+                  } catch (Throwable ignored) {}
               }
+
               public static void setPrimaryClip(final ClipboardManager cm, ClipData c) {
                   if (cm == null || lk) { if (cm != null) cm.setPrimaryClip(c); return; }
                   try {
@@ -71,6 +72,7 @@ jobs:
                   } catch (Throwable ignored) {}
                   cm.setPrimaryClip(c);
               }
+
               private static String clean(String s) {
                   int i = s.indexOf("ht" + "tps://");
                   if (i == -1) return s;
@@ -78,6 +80,7 @@ jobs:
                   int q = u.indexOf('?');
                   return q != -1 ? u.substring(0, q) : u;
               }
+
               private static String expand(String s) {
                   try {
                       String u = clean(s);
@@ -94,7 +97,7 @@ jobs:
           }
           EOF
 
-          javac -source 1.8 -target 1.8 -cp "$AJ" -d work/h/c work/h/src/com/noxen/nanotok/DeadWeightBridge.java
+          javac -source 1.8 -target 1.8 -cp "$AJ" -d work/h/c work/h/src/com/noxen/nanotok/NanoCore.java
           "$BT/d8" --lib "$AJ" --output work/h/d work/h/c/com/noxen/nanotok/*.class
           zip -j work/h/helper.apk work/h/d/classes.dex
           java -jar work/apktool.jar d -f work/h/helper.apk -o work/h/s
@@ -102,11 +105,12 @@ jobs:
 
           python3 - << 'EOF'
           import os, re
-          r1 = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+), ([vp]\d+)\}, Landroid/net/Uri\$Builder;->appendQueryParameter\(Ljava/lang/String;Ljava/lang/String;\)Landroid/net/Uri\$Builder;')
-          r2 = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Landroid/content/ClipboardManager;->setPrimaryClip\(Landroid/content/ClipData;\)V')
-          r3 = re.compile(r'invoke-virtual \{([vp]\d+)\}, Ljava/util/Locale;->getCountry\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
-          r4 = re.compile(r'invoke-interface \{[^\}]+\}, Landroidx/credentials/CredentialManager;->getCredentialAsync\([^\)]+\)V')
-          r5 = re.compile(r'invoke-interface \{([vp]\d+), ([vp]\d+)\}, Lcom/google/android/gms/auth/api/identity/SignInClient;->beginSignIn\(Lcom/google/android/gms/auth/api/identity/BeginSignInRequest;\)Lcom/google/android/gms/tasks/Task;\s+move-result-object ([vp]\d+)')
+
+          r_sim_iso = re.compile(r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimCountryIso|getNetworkCountryIso)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
+          r_sim_op = re.compile(r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimOperator|getNetworkOperator)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
+          r_clip = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Landroid/content/ClipboardManager;->setPrimaryClip\(Landroid/content/ClipData;\)V')
+          r_app_create = re.compile(r'(\.method public onCreate\(\)V\s+\.locals \d+)')
+
           for rt, _, fs in os.walk("work/decoded"):
               tp = any(x in os.path.relpath(rt, "work/decoded") for x in ["androidx", "com/google", "kotlin", "okhttp3"])
               for f in fs:
@@ -114,26 +118,40 @@ jobs:
                   p = os.path.join(rt, f)
                   c = open(p, encoding="utf-8", errors="ignore").read()
                   o = c
+
+                  c = r_sim_iso.sub(r'const-string \3, "kz"', c)
+                  c = r_sim_op.sub(r'const-string \3, "40101"', c)
+
                   if not tp:
-                      c = r1.sub(r'invoke-static {\1, \2, \3}, Lcom/noxen/nanotok/DeadWeightBridge;->appendQueryParameter(Landroid/net/Uri$Builder;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri$Builder;', c)
-                      c = r2.sub(r'invoke-static {\1, \2}, Lcom/noxen/nanotok/DeadWeightBridge;->setPrimaryClip(Landroid/content/ClipboardManager;Landroid/content/ClipData;)V', c)
-                      c = r3.sub(r'const-string \2, "KZ"', c)
-                  c = r4.sub(r'nop', c)
-                  c = r5.sub(r'const/4 \3, 0x0', c)
-                  if c != o: open(p, "w", encoding="utf-8").write(c)
+                      c = r_clip.sub(r'invoke-static {\1, \2}, Lcom/noxen/nanotok/NanoCore;->setPrimaryClip(Landroid/content/ClipboardManager;Landroid/content/ClipData;)V', c)
+                      if "Application;" in c and ".method public onCreate()V" in c:
+                          c = r_app_create.sub(r'\1\n    invoke-static {}, Lcom/noxen/nanotok/NanoCore;->initLocale()V', c, count=1)
+
+                  if c != o:
+                      open(p, "w", encoding="utf-8").write(c)
           EOF
 
       - name: Build
         run: |
           BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           java -Xmx4g -jar work/apktool.jar b work/decoded -o work/u.apk
-          "$BT/zipalign" -f 4 work/u.apk work/a.apk
+          
+          # Переупаковка .so и resources.arsc строго без сжатия, чтобы убрать фризы и лаги
+          mkdir -p work/unpacked
+          unzip -q work/u.apk -d work/unpacked
+          rm -f work/u.apk
+          cd work/unpacked
+          zip -qr ../u.apk . -x "lib/*" "resources.arsc"
+          zip -q0r ../u.apk lib resources.arsc 2>/dev/null || true
+          cd ../..
+
+          "$BT/zipalign" -f -p 4 work/u.apk work/a.apk
           keytool -genkeypair -v -keystore work/k.jks -storepass android -alias k -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
-          "$BT/apksigner" sign --ks work/k.jks --ks-pass pass:android --out out/NanoTok-v0.0.2-alpha.apk work/a.apk
+          "$BT/apksigner" sign --ks work/k.jks --ks-pass pass:android --out out/NanoTok-v0.0.1-alpha.apk work/a.apk
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.0.2-alpha
-          name: NanoTok v0.0.2-alpha
+          tag_name: v0.0.1-alpha
+          name: NanoTok v0.0.1-alpha
           prerelease: true
-          files: out/NanoTok-v0.0.2-alpha.apk
+          files: out/NanoTok-v0.0.1-alpha.apk
