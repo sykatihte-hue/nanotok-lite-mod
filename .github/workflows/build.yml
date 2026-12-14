@@ -12,67 +12,127 @@ jobs:
       contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download base APK and Apktool
+      - name: Setup
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p work
+          mkdir -p work out
           gh release download base -p "TikTok_Lite.apk" -D work/
           gh release download --repo iBotPeaches/Apktool -p "apktool_*.jar" -D work/
           mv work/apktool_*.jar work/apktool.jar
-
-      - name: Decompile & Scan TikTok Lite Internals
-        run: |
           java -Xmx4g -jar work/apktool.jar d -f -r work/TikTok_Lite.apk -o work/decoded
-          
+
+      - name: Patch
+        run: |
+          AJ=$(find $ANDROID_HOME/platforms -name "android.jar" | sort -V | tail -n 1)
+          BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          mkdir -p work/h/src/com/noxen/nanotok work/h/c work/h/d work/h/s work/decoded/smali/com/noxen/nanotok
+
+          cat << 'EOF' > work/h/src/com/noxen/nanotok/DeadWeightBridge.java
+          package com.noxen.nanotok;
+          import android.content.*;
+          import android.net.Uri;
+          import java.net.*;
+          public class DeadWeightBridge {
+              private static volatile boolean lk = false;
+              public static Uri.Builder appendQueryParameter(Uri.Builder b, String k, String v) {
+                  if (k != null) {
+                      if (k.matches("region|carrier_region|sys_region|account_region|residence|op_region")) v = "KZ";
+                      else if (k.equals("mcc_mnc")) v = "40101";
+                  }
+                  return b.appendQueryParameter(k, v);
+              }
+              public static void setPrimaryClip(final ClipboardManager cm, ClipData c) {
+                  if (cm == null || lk) { if (cm != null) cm.setPrimaryClip(c); return; }
+                  try {
+                      if (c != null && c.getItemCount() > 0 && c.getItemAt(0).getText() != null) {
+                          final String raw = c.getItemAt(0).getText().toString();
+                          final String d = String.join(".", "tiktok", "com");
+                          if (raw.contains(d)) {
+                              final String fast = clean(raw);
+                              c = ClipData.newPlainText("NanoTok", fast);
+                              if (raw.contains("vt." + d) || raw.contains("vm." + d)) {
+                                  new Thread(() -> {
+                                      String full = expand(raw);
+                                      if (!full.equals(fast)) {
+                                          try { lk = true; cm.setPrimaryClip(ClipData.newPlainText("NanoTok", full)); }
+                                          finally { lk = false; }
+                                      }
+                                  }).start();
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  cm.setPrimaryClip(c);
+              }
+              private static String clean(String s) {
+                  int i = s.indexOf("ht" + "tps://");
+                  if (i == -1) return s;
+                  String u = s.substring(i).split("\\s+")[0];
+                  int q = u.indexOf('?');
+                  return q != -1 ? u.substring(0, q) : u;
+              }
+              private static String expand(String s) {
+                  try {
+                      String u = clean(s);
+                      HttpURLConnection cn = (HttpURLConnection) new URL(u).openConnection();
+                      cn.setInstanceFollowRedirects(false);
+                      cn.setConnectTimeout(3000);
+                      String loc = cn.getHeaderField("Location");
+                      cn.disconnect();
+                      if (loc != null && loc.startsWith("ht" + "tps://")) u = loc;
+                      int q = u.indexOf('?');
+                      return q != -1 ? u.substring(0, q) : u;
+                  } catch (Throwable e) { return clean(s); }
+              }
+          }
+          EOF
+
+          javac -source 1.8 -target 1.8 -cp "$AJ" -d work/h/c work/h/src/com/noxen/nanotok/DeadWeightBridge.java
+          "$BT/d8" --lib "$AJ" --output work/h/d work/h/c/com/noxen/nanotok/DeadWeightBridge.class
+          java -jar work/apktool.jar d -f work/h/d/classes.dex -o work/h/s
+          cp work/h/s/smali/com/noxen/nanotok/DeadWeightBridge.smali work/decoded/smali/com/noxen/nanotok/
+
           python3 - << 'EOF'
           import os, re
-
-          decoded = "work/decoded"
-          
-          def search_smali(title, pattern_str, max_hits=15):
-              print(f"\n==================== {title} ====================")
-              rx = re.compile(pattern_str)
-              hits = 0
-              for root, _, files in os.walk(decoded):
-                  for fn in sorted(files):
-                      if not fn.endswith(".smali"):
-                          continue
-                      path = os.path.join(root, fn)
-                      with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                          lines = f.readlines()
-                      for idx, line in enumerate(lines):
-                          if rx.search(line):
-                              rel = os.path.relpath(path, decoded)
-                              start = max(0, idx - 2)
-                              end = min(len(lines), idx + 4)
-                              snippet = "".join(f"  {i+1}: {lines[i]}" for i in range(start, end))
-                              print(f"[FILE] {rel}:{idx+1}\n{snippet}")
-                              hits += 1
-                              if hits >= max_hits:
-                                  return
-
-          # 1. Где в сетевых запросах подставляются параметры региона
-          search_smali("1. NETWORK REGION KEYS (carrier_region / sys_region / mcc_mnc)", r'"(carrier_region|sys_region|account_region|mcc_mnc|residence)"', 20)
-
-          # 2. Где вызывается Locale.getCountry()
-          search_smali("2. LOCALE COUNTRY CALLS", r'Ljava/util/Locale;->getCountry\(\)Ljava/lang/String;', 15)
-
-          # 3. Где вызывается новая Google-авторизация (CredentialManager / OneTap / GoogleSignIn)
-          search_smali("3. GOOGLE AUTH (CredentialManager / Identity / GoogleSignIn)", r'(Landroidx/credentials/CredentialManager;|Lcom/google/android/gms/auth/api/identity/Identity;|Lcom/google/android/gms/auth/api/signin/GoogleSignIn;)', 20)
-
-          # 4. Где копируется ссылка при нажатии Поделиться (ClipboardManager)
-          search_smali("4. CLEAN SHARE (ClipboardManager setPrimaryClip)", r'Landroid/content/ClipboardManager;->setPrimaryClip', 10)
-
-          # 5. Где формируется скачивание видео / водяной знак
-          search_smali("5. VIDEO DOWNLOAD / WATERMARK", r'"(download_addr|play_addr|watermark)"', 15)
+          r1 = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+), ([vp]\d+)\}, Landroid/net/Uri\$Builder;->appendQueryParameter\(Ljava/lang/String;Ljava/lang/String;\)Landroid/net/Uri\$Builder;')
+          r2 = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Landroid/content/ClipboardManager;->setPrimaryClip\(Landroid/content/ClipData;\)V')
+          r3 = re.compile(r'invoke-virtual \{([vp]\d+)\}, Ljava/util/Locale;->getCountry\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
+          r4 = re.compile(r'invoke-interface \{[^\}]+\}, Landroidx/credentials/CredentialManager;->getCredentialAsync\([^\)]+\)V')
+          r5 = re.compile(r'invoke-interface \{([vp]\d+), ([vp]\d+)\}, Lcom/google/android/gms/auth/api/identity/SignInClient;->beginSignIn\(Lcom/google/android/gms/auth/api/identity/BeginSignInRequest;\)Lcom/google/android/gms/tasks/Task;\s+move-result-object ([vp]\d+)')
+          for rt, _, fs in os.walk("work/decoded"):
+              tp = any(x in os.path.relpath(rt, "work/decoded") for x in ["androidx", "com/google", "kotlin", "okhttp3"])
+              for f in fs:
+                  if not f.endswith(".smali"): continue
+                  p = os.path.join(rt, f)
+                  c = open(p, encoding="utf-8", errors="ignore").read()
+                  o = c
+                  if not tp:
+                      c = r1.sub(r'invoke-static {\1, \2, \3}, Lcom/noxen/nanotok/DeadWeightBridge;->appendQueryParameter(Landroid/net/Uri$Builder;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri$Builder;', c)
+                      c = r2.sub(r'invoke-static {\1, \2}, Lcom/noxen/nanotok/DeadWeightBridge;->setPrimaryClip(Landroid/content/ClipboardManager;Landroid/content/ClipData;)V', c)
+                      c = r3.sub(r'const-string \2, "KZ"', c)
+                  c = r4.sub(r'nop', c)
+                  c = r5.sub(r'const/4 \3, 0x0', c)
+                  if c != o: open(p, "w", encoding="utf-8").write(c)
           EOF
+
+      - name: Build
+        run: |
+          BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          java -Xmx4g -jar work/apktool.jar b work/decoded -o work/u.apk
+          "$BT/zipalign" -f 4 work/u.apk work/a.apk
+          keytool -genkeypair -v -keystore work/k.jks -storepass android -alias k -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
+          "$BT/apksigner" sign --ks work/k.jks --ks-pass pass:android --out out/NanoTok-v0.0.2-alpha.apk work/a.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.0.2-alpha
+          name: NanoTok v0.0.2-alpha
+          prerelease: true
+          files: out/NanoTok-v0.0.2-alpha.apk
