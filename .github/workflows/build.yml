@@ -21,39 +21,14 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download base APK and LSPatch via GitHub CLI
+      - name: Download base APK and LSPatch
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p work libs
-          
-          # Скачиваем базу из твоего релиза base без использования ссылок
+          mkdir -p work
           gh release download base -p "TikTok_Lite.apk" -D work/
-          
-          # Скачиваем последний релиз jar-файла LSPatch из репозитория LSPosed/LSPatch
           gh release download --repo LSPosed/LSPatch -p "*.jar" -D work/
           mv work/*.jar work/lspatch.jar
-
-      - name: Fetch Xposed API via Gradle
-        run: |
-          cat << 'EOF' > build.gradle
-          repositories {
-              mavenCentral()
-              google()
-          }
-          configurations {
-              xposed
-          }
-          dependencies {
-              xposed 'de.robv.android.xposed:api:82'
-          }
-          task copyLibs(type: Copy) {
-              from configurations.xposed
-              into 'libs'
-              rename { 'api-82.jar' }
-          }
-          EOF
-          gradle copyLibs
 
       - name: Compile Xposed Module APK
         run: |
@@ -62,8 +37,20 @@ jobs:
           
           mkdir -p build/classes build/dex build/apk
           
+          SCHEMA_URI="ht""tp://schemas.android.""com/apk/res/android"
+          cat << EOF > src/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="${SCHEMA_URI}" package="com.noxen.nanotok" android:versionCode="1" android:versionName="0.0.1-alpha">
+              <application android:label="NanoTok">
+                  <meta-data android:name="xposedmodule" android:value="true" />
+                  <meta-data android:name="xposeddescription" android:value="NanoTok Alpha" />
+                  <meta-data android:name="xposedminversion" android:value="82" />
+              </application>
+          </manifest>
+          EOF
+
           javac -source 1.8 -target 1.8 \
-            -cp "$ANDROID_JAR:libs/api-82.jar" \
+            -cp "$ANDROID_JAR:work/lspatch.jar" \
             -d build/classes \
             src/com/noxen/nanotok/MainHook.java
             
