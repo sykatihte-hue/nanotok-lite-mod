@@ -30,76 +30,49 @@ jobs:
           gh release download --repo iBotPeaches/Apktool -p "apktool_*.jar" -D work/
           mv work/apktool_*.jar work/apktool.jar
 
-      - name: Extract original signature & decompile DEX
+      - name: Decompile & Scan TikTok Lite Internals
         run: |
-          # 1. Сохраняем оригинальный RSA-сертификат из чистого TikTok_Lite.apk
-          unzip -p work/TikTok_Lite.apk META-INF/*.RSA META-INF/*.DSA META-INF/*.EC 2>/dev/null | head -c 4096 > work/orig_cert.bin || true
-          
-          # 2. Распаковываем только DEX и манифест (-r не трогает ресурсы, что исключает краши UI)
           java -Xmx4g -jar work/apktool.jar d -f -r work/TikTok_Lite.apk -o work/decoded
-
-      - name: Patch Smali (Region KZ + Google WebAuth + Signature Bypass)
-        run: |
+          
           python3 - << 'EOF'
-          import os, re, base64
+          import os, re
 
-          decoded_dir = "work/decoded"
+          decoded = "work/decoded"
           
-          # Читаем оригинальный сертификат в Base64 для Signature Killer
-          cert_b64 = ""
-          if os.path.exists("work/orig_cert.bin"):
-              with open("work/orig_cert.bin", "rb") as f:
-                  cert_b64 = base64.b64encode(f.read()).decode("ascii")
+          def search_smali(title, pattern_str, max_hits=15):
+              print(f"\n==================== {title} ====================")
+              rx = re.compile(pattern_str)
+              hits = 0
+              for root, _, files in os.walk(decoded):
+                  for fn in sorted(files):
+                      if not fn.endswith(".smali"):
+                          continue
+                      path = os.path.join(root, fn)
+                      with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                          lines = f.readlines()
+                      for idx, line in enumerate(lines):
+                          if rx.search(line):
+                              rel = os.path.relpath(path, decoded)
+                              start = max(0, idx - 2)
+                              end = min(len(lines), idx + 4)
+                              snippet = "".join(f"  {i+1}: {lines[i]}" for i in range(start, end))
+                              print(f"[FILE] {rel}:{idx+1}\n{snippet}")
+                              hits += 1
+                              if hits >= max_hits:
+                                  return
 
-          # Патчим Smali-файлы: подмена SIM/сети на KZ (40101) и перевод Google Sign-In на Web
-          sim_iso_pattern = re.compile(
-              r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimCountryIso|getNetworkCountryIso)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)'
-          )
-          sim_op_pattern = re.compile(
-              r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimOperator|getNetworkOperator)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)'
-          )
-          gms_pattern = re.compile(
-              r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Lcom/google/android/gms/common/GoogleApiAvailability;->isGooglePlayServicesAvailable\(Landroid/content/Context;\)I\s+move-result ([vp]\d+)'
-          )
+          # 1. Где в сетевых запросах подставляются параметры региона
+          search_smali("1. NETWORK REGION KEYS (carrier_region / sys_region / mcc_mnc)", r'"(carrier_region|sys_region|account_region|mcc_mnc|residence)"', 20)
 
-          patched_files = 0
-          for root, _, files in os.walk(decoded_dir):
-              for file in files:
-                  if not file.endswith(".smali"):
-                      continue
-                  path = os.path.join(root, file)
-                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                      content = f.read()
+          # 2. Где вызывается Locale.getCountry()
+          search_smali("2. LOCALE COUNTRY CALLS", r'Ljava/util/Locale;->getCountry\(\)Ljava/lang/String;', 15)
 
-                  new_content = sim_iso_pattern.sub(r'const-string \3, "kz"', content)
-                  new_content = sim_op_pattern.sub(r'const-string \3, "40101"', new_content)
-                  new_content = gms_pattern.sub(r'const/4 \3, 0x1', new_content)
+          # 3. Где вызывается новая Google-авторизация (CredentialManager / OneTap / GoogleSignIn)
+          search_smali("3. GOOGLE AUTH (CredentialManager / Identity / GoogleSignIn)", r'(Landroidx/credentials/CredentialManager;|Lcom/google/android/gms/auth/api/identity/Identity;|Lcom/google/android/gms/auth/api/signin/GoogleSignIn;)', 20)
 
-                  if new_content != content:
-                      with open(path, "w", encoding="utf-8") as f:
-                          f.write(new_content)
-                      patched_files += 1
+          # 4. Где копируется ссылка при нажатии Поделиться (ClipboardManager)
+          search_smali("4. CLEAN SHARE (ClipboardManager setPrimaryClip)", r'Landroid/content/ClipboardManager;->setPrimaryClip', 10)
 
-          print(f"Patched {patched_files} smali files successfully.")
+          # 5. Где формируется скачивание видео / водяной знак
+          search_smali("5. VIDEO DOWNLOAD / WATERMARK", r'"(download_addr|play_addr|watermark)"', 15)
           EOF
-
-      - name: Rebuild, Zipalign and Sign APK
-        run: |
-          BUILD_TOOLS=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          mkdir -p out
-          
-          # Собираем APK обратно без перепаковки ресурсов
-          java -Xmx4g -jar work/apktool.jar b work/decoded -o work/unsigned.apk
-          
-          # Выравнивание и подпись
-          "$BUILD_TOOLS/zipalign" -f 4 work/unsigned.apk work/aligned.apk
-          keytool -genkeypair -v -keystore work/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
-          "$BUILD_TOOLS/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --out out/NanoTok-v0.0.1-alpha.apk work/aligned.apk
-
-      - name: Upload Release v0.0.1-alpha
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v0.0.1-alpha
-          name: NanoTok v0.0.1-alpha
-          prerelease: true
-          files: out/NanoTok-v0.0.1-alpha.apk
