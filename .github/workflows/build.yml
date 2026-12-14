@@ -35,8 +35,62 @@ jobs:
           ANDROID_JAR=$(find $ANDROID_HOME/platforms -name "android.jar" | sort -V | tail -n 1)
           BUILD_TOOLS=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
           
-          mkdir -p build/classes build/dex build/apk
+          mkdir -p build/classes build/dex build/apk build/stubs/de/robv/android/xposed/callbacks
           
+          # Создаём заглушки Xposed API для компиляции (compileOnly)
+          cat << 'EOF' > build/stubs/de/robv/android/xposed/callbacks/XC_LoadPackage.java
+          package de.robv.android.xposed.callbacks;
+          public class XC_LoadPackage {
+              public static class LoadPackageParam {
+                  public String packageName;
+                  public ClassLoader classLoader;
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build/stubs/de/robv/android/xposed/IXposedHookLoadPackage.java
+          package de.robv.android.xposed;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public interface IXposedHookLoadPackage {
+              void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable;
+          }
+          EOF
+
+          cat << 'EOF' > build/stubs/de/robv/android/xposed/XC_MethodHook.java
+          package de.robv.android.xposed;
+          public class XC_MethodHook {
+              public static class MethodHookParam {
+                  public Object thisObject;
+                  public Object[] args;
+                  public Object getResult() { return null; }
+                  public void setResult(Object result) {}
+              }
+              protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
+              protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
+          }
+          EOF
+
+          cat << 'EOF' > build/stubs/de/robv/android/xposed/XC_MethodReplacement.java
+          package de.robv.android.xposed;
+          public abstract class XC_MethodReplacement extends XC_MethodHook {
+              public static XC_MethodReplacement returnConstant(final Object result) { return null; }
+          }
+          EOF
+
+          cat << 'EOF' > build/stubs/de/robv/android/xposed/XposedHelpers.java
+          package de.robv.android.xposed;
+          public class XposedHelpers {
+              public static Class<?> findClassIfExists(String className, ClassLoader classLoader) { return null; }
+              public static Object findAndHookMethod(Class<?> clazz, String methodName, Object... parameterTypesAndCallback) { return null; }
+              public static Object findAndHookMethod(String className, ClassLoader classLoader, String methodName, Object... parameterTypesAndCallback) { return null; }
+          }
+          EOF
+
+          # Компилируем заглушки в отдельный jar (не попадёт в dex)
+          javac -source 1.8 -target 1.8 -d build/stubs $(find build/stubs -name "*.java")
+          jar cf work/xposed-api.jar -C build/stubs de
+
+          # Генерируем AndroidManifest.xml
           SCHEMA_URI="ht""tp://schemas.android.""com/apk/res/android"
           cat << EOF > src/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
@@ -49,8 +103,9 @@ jobs:
           </manifest>
           EOF
 
+          # Компилируем наш MainHook.java
           javac -source 1.8 -target 1.8 \
-            -cp "$ANDROID_JAR:work/lspatch.jar" \
+            -cp "$ANDROID_JAR:work/xposed-api.jar" \
             -d build/classes \
             src/com/noxen/nanotok/MainHook.java
             
