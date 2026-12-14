@@ -1,0 +1,98 @@
+name: Build NanoTok Alpha
+
+on:
+  push:
+    branches: [ alpha ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Download base APK and LSPatch via GitHub CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work libs
+          
+          # Скачиваем базу из твоего релиза base без использования ссылок
+          gh release download base -p "TikTok_Lite.apk" -D work/
+          
+          # Скачиваем последний релиз jar-файла LSPatch из репозитория LSPosed/LSPatch
+          gh release download --repo LSPosed/LSPatch -p "*.jar" -D work/
+          mv work/*.jar work/lspatch.jar
+
+      - name: Fetch Xposed API via Gradle
+        run: |
+          cat << 'EOF' > build.gradle
+          repositories {
+              mavenCentral()
+              google()
+          }
+          configurations {
+              xposed
+          }
+          dependencies {
+              xposed 'de.robv.android.xposed:api:82'
+          }
+          task copyLibs(type: Copy) {
+              from configurations.xposed
+              into 'libs'
+              rename { 'api-82.jar' }
+          }
+          EOF
+          gradle copyLibs
+
+      - name: Compile Xposed Module APK
+        run: |
+          ANDROID_JAR=$(find $ANDROID_HOME/platforms -name "android.jar" | sort -V | tail -n 1)
+          BUILD_TOOLS=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          
+          mkdir -p build/classes build/dex build/apk
+          
+          javac -source 1.8 -target 1.8 \
+            -cp "$ANDROID_JAR:libs/api-82.jar" \
+            -d build/classes \
+            src/com/noxen/nanotok/MainHook.java
+            
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output build/dex $(find build/classes -name "*.class")
+          
+          "$BUILD_TOOLS/aapt" package -f -M src/AndroidManifest.xml \
+            -A src/assets \
+            -I "$ANDROID_JAR" \
+            -F build/apk/module_unsigned.apk
+            
+          cd build/dex && zip -u ../apk/module_unsigned.apk classes.dex && cd ../..
+          
+          "$BUILD_TOOLS/zipalign" -f 4 build/apk/module_unsigned.apk build/apk/module_aligned.apk
+          keytool -genkeypair -v -keystore work/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
+          "$BUILD_TOOLS/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --out work/nanotok_module.apk build/apk/module_aligned.apk
+
+      - name: Patch TikTok Lite via LSPatch
+        run: |
+          mkdir -p out
+          java -jar work/lspatch.jar work/TikTok_Lite.apk \
+            -m work/nanotok_module.apk \
+            -o out \
+            --force
+          mv out/*.apk out/NanoTok-v0.0.1-alpha.apk
+
+      - name: Upload Release v0.0.1-alpha
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.0.1-alpha
+          name: NanoTok v0.0.1-alpha
+          prerelease: true
+          files: out/NanoTok-v0.0.1-alpha.apk
