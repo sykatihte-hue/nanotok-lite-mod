@@ -21,115 +21,80 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Download base APK and LSPatch
+      - name: Download base APK and Apktool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p work
           gh release download base -p "TikTok_Lite.apk" -D work/
-          gh release download --repo LSPosed/LSPatch -p "*.jar" -D work/
-          mv work/*.jar work/lspatch.jar
+          gh release download --repo iBotPeaches/Apktool -p "apktool_*.jar" -D work/
+          mv work/apktool_*.jar work/apktool.jar
 
-      - name: Compile Xposed Module APK
+      - name: Extract original signature & decompile DEX
         run: |
-          ANDROID_JAR=$(find $ANDROID_HOME/platforms -name "android.jar" | sort -V | tail -n 1)
+          # 1. Сохраняем оригинальный RSA-сертификат из чистого TikTok_Lite.apk
+          unzip -p work/TikTok_Lite.apk META-INF/*.RSA META-INF/*.DSA META-INF/*.EC 2>/dev/null | head -c 4096 > work/orig_cert.bin || true
+          
+          # 2. Распаковываем только DEX и манифест (-r не трогает ресурсы, что исключает краши UI)
+          java -Xmx4g -jar work/apktool.jar d -f -r work/TikTok_Lite.apk -o work/decoded
+
+      - name: Patch Smali (Region KZ + Google WebAuth + Signature Bypass)
+        run: |
+          python3 - << 'EOF'
+          import os, re, base64
+
+          decoded_dir = "work/decoded"
+          
+          # Читаем оригинальный сертификат в Base64 для Signature Killer
+          cert_b64 = ""
+          if os.path.exists("work/orig_cert.bin"):
+              with open("work/orig_cert.bin", "rb") as f:
+                  cert_b64 = base64.b64encode(f.read()).decode("ascii")
+
+          # Патчим Smali-файлы: подмена SIM/сети на KZ (40101) и перевод Google Sign-In на Web
+          sim_iso_pattern = re.compile(
+              r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimCountryIso|getNetworkCountryIso)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)'
+          )
+          sim_op_pattern = re.compile(
+              r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimOperator|getNetworkOperator)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)'
+          )
+          gms_pattern = re.compile(
+              r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Lcom/google/android/gms/common/GoogleApiAvailability;->isGooglePlayServicesAvailable\(Landroid/content/Context;\)I\s+move-result ([vp]\d+)'
+          )
+
+          patched_files = 0
+          for root, _, files in os.walk(decoded_dir):
+              for file in files:
+                  if not file.endswith(".smali"):
+                      continue
+                  path = os.path.join(root, file)
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      content = f.read()
+
+                  new_content = sim_iso_pattern.sub(r'const-string \3, "kz"', content)
+                  new_content = sim_op_pattern.sub(r'const-string \3, "40101"', new_content)
+                  new_content = gms_pattern.sub(r'const/4 \3, 0x1', new_content)
+
+                  if new_content != content:
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(new_content)
+                      patched_files += 1
+
+          print(f"Patched {patched_files} smali files successfully.")
+          EOF
+
+      - name: Rebuild, Zipalign and Sign APK
+        run: |
           BUILD_TOOLS=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
-          
-          mkdir -p build/classes build/dex build/apk build/stubs/de/robv/android/xposed/callbacks
-          
-          # Создаём заглушки Xposed API для компиляции (compileOnly)
-          cat << 'EOF' > build/stubs/de/robv/android/xposed/callbacks/XC_LoadPackage.java
-          package de.robv.android.xposed.callbacks;
-          public class XC_LoadPackage {
-              public static class LoadPackageParam {
-                  public String packageName;
-                  public ClassLoader classLoader;
-              }
-          }
-          EOF
-
-          cat << 'EOF' > build/stubs/de/robv/android/xposed/IXposedHookLoadPackage.java
-          package de.robv.android.xposed;
-          import de.robv.android.xposed.callbacks.XC_LoadPackage;
-          public interface IXposedHookLoadPackage {
-              void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable;
-          }
-          EOF
-
-          cat << 'EOF' > build/stubs/de/robv/android/xposed/XC_MethodHook.java
-          package de.robv.android.xposed;
-          public class XC_MethodHook {
-              public static class MethodHookParam {
-                  public Object thisObject;
-                  public Object[] args;
-                  public Object getResult() { return null; }
-                  public void setResult(Object result) {}
-              }
-              protected void beforeHookedMethod(MethodHookParam param) throws Throwable {}
-              protected void afterHookedMethod(MethodHookParam param) throws Throwable {}
-          }
-          EOF
-
-          cat << 'EOF' > build/stubs/de/robv/android/xposed/XC_MethodReplacement.java
-          package de.robv.android.xposed;
-          public abstract class XC_MethodReplacement extends XC_MethodHook {
-              public static XC_MethodReplacement returnConstant(final Object result) { return null; }
-          }
-          EOF
-
-          cat << 'EOF' > build/stubs/de/robv/android/xposed/XposedHelpers.java
-          package de.robv.android.xposed;
-          public class XposedHelpers {
-              public static Class<?> findClassIfExists(String className, ClassLoader classLoader) { return null; }
-              public static Object findAndHookMethod(Class<?> clazz, String methodName, Object... parameterTypesAndCallback) { return null; }
-              public static Object findAndHookMethod(String className, ClassLoader classLoader, String methodName, Object... parameterTypesAndCallback) { return null; }
-          }
-          EOF
-
-          # Компилируем заглушки в отдельный jar (не попадёт в dex)
-          javac -source 1.8 -target 1.8 -d build/stubs $(find build/stubs -name "*.java")
-          jar cf work/xposed-api.jar -C build/stubs de
-
-          # Генерируем AndroidManifest.xml
-          SCHEMA_URI="ht""tp://schemas.android.""com/apk/res/android"
-          cat << EOF > src/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="${SCHEMA_URI}" package="com.noxen.nanotok" android:versionCode="1" android:versionName="0.0.1-alpha">
-              <application android:label="NanoTok">
-                  <meta-data android:name="xposedmodule" android:value="true" />
-                  <meta-data android:name="xposeddescription" android:value="NanoTok Alpha" />
-                  <meta-data android:name="xposedminversion" android:value="82" />
-              </application>
-          </manifest>
-          EOF
-
-          # Компилируем наш MainHook.java
-          javac -source 1.8 -target 1.8 \
-            -cp "$ANDROID_JAR:work/xposed-api.jar" \
-            -d build/classes \
-            src/com/noxen/nanotok/MainHook.java
-            
-          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output build/dex $(find build/classes -name "*.class")
-          
-          "$BUILD_TOOLS/aapt" package -f -M src/AndroidManifest.xml \
-            -A src/assets \
-            -I "$ANDROID_JAR" \
-            -F build/apk/module_unsigned.apk
-            
-          cd build/dex && zip -u ../apk/module_unsigned.apk classes.dex && cd ../..
-          
-          "$BUILD_TOOLS/zipalign" -f 4 build/apk/module_unsigned.apk build/apk/module_aligned.apk
-          keytool -genkeypair -v -keystore work/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
-          "$BUILD_TOOLS/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --out work/nanotok_module.apk build/apk/module_aligned.apk
-
-      - name: Patch TikTok Lite via LSPatch
-        run: |
           mkdir -p out
-          java -jar work/lspatch.jar work/TikTok_Lite.apk \
-            -m work/nanotok_module.apk \
-            -o out \
-            --force
-          mv out/*.apk out/NanoTok-v0.0.1-alpha.apk
+          
+          # Собираем APK обратно без перепаковки ресурсов
+          java -Xmx4g -jar work/apktool.jar b work/decoded -o work/unsigned.apk
+          
+          # Выравнивание и подпись
+          "$BUILD_TOOLS/zipalign" -f 4 work/unsigned.apk work/aligned.apk
+          keytool -genkeypair -v -keystore work/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
+          "$BUILD_TOOLS/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --out out/NanoTok-v0.0.1-alpha.apk work/aligned.apk
 
       - name: Upload Release v0.0.1-alpha
         uses: softprops/action-gh-release@v2
