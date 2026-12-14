@@ -95,9 +95,10 @@ jobs:
           EOF
 
           javac -source 1.8 -target 1.8 -cp "$AJ" -d work/h/c work/h/src/com/noxen/nanotok/DeadWeightBridge.java
-          "$BT/d8" --lib "$AJ" --output work/h/d work/h/c/com/noxen/nanotok/DeadWeightBridge.class
-          java -jar work/apktool.jar d -f work/h/d/classes.dex -o work/h/s
-          cp work/h/s/smali/com/noxen/nanotok/DeadWeightBridge.smali work/decoded/smali/com/noxen/nanotok/
+          "$BT/d8" --lib "$AJ" --output work/h/d work/h/c/com/noxen/nanotok/*.class
+          zip -j work/h/helper.apk work/h/d/classes.dex
+          java -jar work/apktool.jar d -f work/h/helper.apk -o work/h/s
+          cp work/h/s/smali/com/noxen/nanotok/*.smali work/decoded/smali/com/noxen/nanotok/
 
           python3 - << 'EOF'
           import os, re
