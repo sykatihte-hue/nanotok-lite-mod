@@ -1,0 +1,157 @@
+name: Build NanoTok Alpha
+
+on:
+  push:
+    branches: [ alpha ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work out
+          gh release download base -p "TikTok_Lite.apk" -D work/
+          gh release download --repo iBotPeaches/Apktool -p "apktool_*.jar" -D work/
+          mv work/apktool_*.jar work/apktool.jar
+          java -Xmx4g -jar work/apktool.jar d -f -r work/TikTok_Lite.apk -o work/decoded
+
+      - name: Patch
+        run: |
+          AJ=$(find $ANDROID_HOME/platforms -name "android.jar" | sort -V | tail -n 1)
+          BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          mkdir -p work/h/src/com/noxen/nanotok work/h/c work/h/d work/h/s work/decoded/smali/com/noxen/nanotok
+
+          cat << 'EOF' > work/h/src/com/noxen/nanotok/NanoCore.java
+          package com.noxen.nanotok;
+          import android.content.*;
+          import java.net.*;
+          import java.util.*;
+
+          public class NanoCore {
+              private static volatile boolean lk = false;
+
+              public static void initLocale() {
+                  try {
+                      Locale.setDefault(new Locale("ru", "KZ"));
+                  } catch (Throwable ignored) {}
+              }
+
+              public static void setPrimaryClip(final ClipboardManager cm, ClipData c) {
+                  if (cm == null || lk) { if (cm != null) cm.setPrimaryClip(c); return; }
+                  try {
+                      if (c != null && c.getItemCount() > 0 && c.getItemAt(0).getText() != null) {
+                          final String raw = c.getItemAt(0).getText().toString();
+                          final String d = String.join(".", "tiktok", "com");
+                          if (raw.contains(d)) {
+                              final String fast = clean(raw);
+                              c = ClipData.newPlainText("NanoTok", fast);
+                              if (raw.contains("vt." + d) || raw.contains("vm." + d)) {
+                                  new Thread(() -> {
+                                      String full = expand(raw);
+                                      if (!full.equals(fast)) {
+                                          try { lk = true; cm.setPrimaryClip(ClipData.newPlainText("NanoTok", full)); }
+                                          finally { lk = false; }
+                                      }
+                                  }).start();
+                              }
+                          }
+                      }
+                  } catch (Throwable ignored) {}
+                  cm.setPrimaryClip(c);
+              }
+
+              private static String clean(String s) {
+                  int i = s.indexOf("ht" + "tps://");
+                  if (i == -1) return s;
+                  String u = s.substring(i).split("\\s+")[0];
+                  int q = u.indexOf('?');
+                  return q != -1 ? u.substring(0, q) : u;
+              }
+
+              private static String expand(String s) {
+                  try {
+                      String u = clean(s);
+                      HttpURLConnection cn = (HttpURLConnection) new URL(u).openConnection();
+                      cn.setInstanceFollowRedirects(false);
+                      cn.setConnectTimeout(3000);
+                      String loc = cn.getHeaderField("Location");
+                      cn.disconnect();
+                      if (loc != null && loc.startsWith("ht" + "tps://")) u = loc;
+                      int q = u.indexOf('?');
+                      return q != -1 ? u.substring(0, q) : u;
+                  } catch (Throwable e) { return clean(s); }
+              }
+          }
+          EOF
+
+          javac -source 1.8 -target 1.8 -cp "$AJ" -d work/h/c work/h/src/com/noxen/nanotok/NanoCore.java
+          "$BT/d8" --lib "$AJ" --output work/h/d work/h/c/com/noxen/nanotok/*.class
+          zip -j work/h/helper.apk work/h/d/classes.dex
+          java -jar work/apktool.jar d -f work/h/helper.apk -o work/h/s
+          cp work/h/s/smali/com/noxen/nanotok/*.smali work/decoded/smali/com/noxen/nanotok/
+
+          python3 - << 'EOF'
+          import os, re
+
+          r_sim_iso = re.compile(r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimCountryIso|getNetworkCountryIso)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
+          r_sim_op = re.compile(r'invoke-virtual \{([vp]\d+)\}, Landroid/telephony/TelephonyManager;->(getSimOperator|getNetworkOperator)\(\)Ljava/lang/String;\s+move-result-object ([vp]\d+)')
+          r_clip = re.compile(r'invoke-virtual \{([vp]\d+), ([vp]\d+)\}, Landroid/content/ClipboardManager;->setPrimaryClip\(Landroid/content/ClipData;\)V')
+          r_app_create = re.compile(r'(\.method public onCreate\(\)V\s+\.locals \d+)')
+
+          for rt, _, fs in os.walk("work/decoded"):
+              tp = any(x in os.path.relpath(rt, "work/decoded") for x in ["androidx", "com/google", "kotlin", "okhttp3"])
+              for f in fs:
+                  if not f.endswith(".smali"): continue
+                  p = os.path.join(rt, f)
+                  c = open(p, encoding="utf-8", errors="ignore").read()
+                  o = c
+
+                  c = r_sim_iso.sub(r'const-string \3, "kz"', c)
+                  c = r_sim_op.sub(r'const-string \3, "40101"', c)
+
+                  if not tp:
+                      c = r_clip.sub(r'invoke-static {\1, \2}, Lcom/noxen/nanotok/NanoCore;->setPrimaryClip(Landroid/content/ClipboardManager;Landroid/content/ClipData;)V', c)
+                      if "Application;" in c and ".method public onCreate()V" in c:
+                          c = r_app_create.sub(r'\1\n    invoke-static {}, Lcom/noxen/nanotok/NanoCore;->initLocale()V', c, count=1)
+
+                  if c != o:
+                      open(p, "w", encoding="utf-8").write(c)
+          EOF
+
+      - name: Build
+        run: |
+          BT=$(find $ANDROID_HOME/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          java -Xmx4g -jar work/apktool.jar b work/decoded -o work/u.apk
+          
+          # Переупаковка .so и resources.arsc строго без сжатия, чтобы убрать фризы и лаги
+          mkdir -p work/unpacked
+          unzip -q work/u.apk -d work/unpacked
+          rm -f work/u.apk
+          cd work/unpacked
+          zip -qr ../u.apk . -x "lib/*" "resources.arsc"
+          zip -q0r ../u.apk lib resources.arsc 2>/dev/null || true
+          cd ../..
+
+          "$BT/zipalign" -f -p 4 work/u.apk work/a.apk
+          keytool -genkeypair -v -keystore work/k.jks -storepass android -alias k -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Noxen,O=NanoTok,C=KZ"
+          "$BT/apksigner" sign --ks work/k.jks --ks-pass pass:android --out out/NanoTok-v0.0.1-alpha.apk work/a.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.0.1-alpha
+          name: NanoTok v0.0.1-alpha
+          prerelease: true
+          files: out/NanoTok-v0.0.1-alpha.apk
